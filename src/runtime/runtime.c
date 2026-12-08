@@ -64,6 +64,9 @@ extern int sqfs_opt_proc(void* data, const char* arg, int key, struct fuse_args*
 #include <libgen.h>
 #include <dirent.h>
 #include <ctype.h>
+// <sys/auxv.h> would include <elf.h>, whose definitions clash with the ELF definitions in this file
+#include <linux/auxvec.h>
+unsigned long getauxval(unsigned long type);
 
 const char* fusermountPath = NULL;
 
@@ -716,6 +719,60 @@ void print_help(const char* appimage_path) {
             "for information on how to obtain and build the source code\n", appimage_path);
 }
 
+/* Without /proc, e.g., in a chroot, /proc/self/exe cannot be opened. Then use the path that was
+ * passed to execve(), which the kernel hands to the program as AT_EXECFN. It may be relative to
+ * the current directory, which has not been changed at this point. When the AppImage was started
+ * through an interpreter (a #! line, binfmt_misc), it names the script instead of the AppImage,
+ * so it is only accepted if the file carries the magic bytes of a type 2 AppImage.
+ * See https://github.com/AppImage/type2-runtime/issues/164 */
+static bool find_appimage_without_proc(char* path) {
+    const char* execfn = (const char*) getauxval(AT_EXECFN);
+    if (execfn == NULL || execfn[0] == '\0')
+        return false;
+
+    if (execfn[0] == '/') {
+        if (strlen(execfn) >= PATH_MAX)
+            return false;
+        strcpy(path, execfn);
+    } else {
+        char cwd[PATH_MAX];
+        if (getcwd(cwd, sizeof(cwd)) == NULL)
+            return false;
+        const char* separator = strcmp(cwd, "/") == 0 ? "" : "/";
+        if (snprintf(path, PATH_MAX, "%s%s%s", cwd, separator, execfn) >= PATH_MAX)
+            return false;
+    }
+
+    int fd = open(path, O_RDONLY | O_CLOEXEC);
+    if (fd < 0)
+        return false;
+    unsigned char magic[3];
+    const ssize_t n = pread(fd, magic, sizeof(magic), 8);
+    close(fd);
+
+    return n == sizeof(magic) && magic[0] == 'A' && magic[1] == 'I' && magic[2] == 0x02;
+}
+
+/* Absolute path of the AppImage: /proc/self/exe is a link to it, any other path is resolved */
+static bool appimage_full_path(const char* appimage_path, char* fullpath) {
+    if (strcmp(appimage_path, "/proc/self/exe") == 0) {
+        const ssize_t len = readlink(appimage_path, fullpath, PATH_MAX - 1);
+        if (len < 0)
+            return false;
+        fullpath[len] = '\0';
+        return true;
+    }
+
+    char* abspath = realpath(appimage_path, NULL);
+    if (abspath == NULL)
+        return false;
+    const bool fits = strlen(abspath) < PATH_MAX;
+    if (fits)
+        strcpy(fullpath, abspath);
+    free(abspath);
+    return fits;
+}
+
 void portable_option(const char* arg, const char* appimage_path, const char* name) {
     char option[32];
     sprintf(option, "appimage-portable-%s", name);
@@ -724,12 +781,10 @@ void portable_option(const char* arg, const char* appimage_path, const char* nam
         char portable_dir[PATH_MAX];
         char fullpath[PATH_MAX];
 
-        ssize_t length = readlink(appimage_path, fullpath, sizeof(fullpath));
-        if (length < 0) {
+        if (!appimage_full_path(appimage_path, fullpath)) {
             fprintf(stderr, "Error getting realpath for %s\n", appimage_path);
             exit(EXIT_FAILURE);
         }
-        fullpath[length] = '\0';
 
         sprintf(portable_dir, "%s.%s", fullpath, name);
         if (!mkdir(portable_dir, S_IRWXU))
@@ -1482,6 +1537,13 @@ int main(int argc, char* argv[]) {
     if (getenv("TARGET_APPIMAGE") == NULL) {
         strcpy(appimage_path, "/proc/self/exe");
         strcpy(argv0_path, argv[0]);
+
+        char path_without_proc[PATH_MAX];
+        if (access(appimage_path, R_OK) != 0 && find_appimage_without_proc(path_without_proc)) {
+            if (verbose)
+                fprintf(stderr, "Cannot open /proc/self/exe, using %s\n", path_without_proc);
+            strcpy(appimage_path, path_without_proc);
+        }
     } else {
         strcpy(appimage_path, getenv("TARGET_APPIMAGE"));
         strcpy(argv0_path, getenv("TARGET_APPIMAGE"));
@@ -1511,12 +1573,10 @@ int main(int argc, char* argv[]) {
     if (arg && strcmp(arg, "appimage-help") == 0) {
         char fullpath[PATH_MAX];
 
-        ssize_t length = readlink(appimage_path, fullpath, sizeof(fullpath));
-        if (length < 0) {
+        if (!appimage_full_path(appimage_path, fullpath)) {
             fprintf(stderr, "Error getting realpath for %s\n", appimage_path);
             exit(EXIT_EXECERROR);
         }
-        fullpath[length] = '\0';
 
         print_help(fullpath);
         exit(0);
@@ -1559,22 +1619,9 @@ int main(int argc, char* argv[]) {
     // calculate full path of AppImage
     char fullpath[PATH_MAX];
 
-    if (getenv("TARGET_APPIMAGE") == NULL) {
-        // If we are operating on this file itself
-        ssize_t len = readlink(appimage_path, fullpath, sizeof(fullpath));
-        if (len < 0) {
-            perror("Failed to obtain absolute path");
-            exit(EXIT_EXECERROR);
-        }
-        fullpath[len] = '\0';
-    } else {
-        char* abspath = realpath(appimage_path, NULL);
-        if (abspath == NULL) {
-            perror("Failed to obtain absolute path");
-            exit(EXIT_EXECERROR);
-        }
-        strcpy(fullpath, abspath);
-        free(abspath);
+    if (!appimage_full_path(appimage_path, fullpath)) {
+        perror("Failed to obtain absolute path");
+        exit(EXIT_EXECERROR);
     }
 
     if (getenv("APPIMAGE_EXTRACT_AND_RUN") != NULL || (arg && strcmp(arg, "appimage-extract-and-run") == 0)) {
