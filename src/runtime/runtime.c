@@ -64,6 +64,7 @@ extern int sqfs_opt_proc(void* data, const char* arg, int key, struct fuse_args*
 #include <libgen.h>
 #include <dirent.h>
 #include <ctype.h>
+#include <sys/prctl.h>
 
 const char* fusermountPath = NULL;
 
@@ -617,7 +618,7 @@ mkdir_p(const char* const path) {
             /* Temporarily truncate */
             *p = '\0';
 
-            if (mkdir(_path, 0755) != 0) {
+            if (mkdir(_path, 0700) != 0) {
                 if (errno != EEXIST)
                     return -1;
             }
@@ -626,7 +627,7 @@ mkdir_p(const char* const path) {
         }
     }
 
-    if (mkdir(_path, 0755) != 0) {
+    if (mkdir(_path, 0700) != 0) {
         if (errno != EEXIST)
             return -1;
     }
@@ -980,6 +981,44 @@ typedef struct {
 } fusefs_init_ctx_t;
 static fusefs_init_ctx_t fusefs_init_ctx;
 
+static struct fuse_session* fuse_session;
+static volatile sig_atomic_t payload_ended = 0;
+static int payload_status;
+
+/* End the fuse session with the payload, and pass other signals on to it: it needs its files to shut down */
+static void handle_signal(int sig, siginfo_t* info, void* context) {
+    const int saved_errno = errno;
+    const pid_t payload = fusefs_init_ctx.childpid;
+
+    if (sig == SIGCHLD || sig == SIGALRM) {
+        if (payload > 0 && !payload_ended && waitpid(payload, &payload_status, WNOHANG) == payload)
+            payload_ended = 1;
+        if (payload_ended) {
+            fuse_session_exit(fuse_session);
+            alarm(1); /* again, in case the session was just about to wait for a request */
+        }
+    } else if (payload == 0) {
+        /* Not started yet, or in the payload process itself (--appimage-mount) */
+        signal(sig, SIG_DFL);
+        raise(sig);
+    } else if (!payload_ended && info->si_code <= 0) {
+        /* Signals of the terminal (sent by the kernel) reach the payload on their own */
+        kill(payload, sig);
+    }
+    errno = saved_errno;
+}
+
+static void set_signal_handlers(void) {
+    const int signals[] = {SIGCHLD, SIGALRM, SIGHUP, SIGINT, SIGQUIT, SIGTERM, SIGUSR1, SIGUSR2};
+    struct sigaction sa = {.sa_sigaction = handle_signal, .sa_flags = SA_SIGINFO};
+    struct sigaction old;
+    for (size_t i = 0; i < sizeof(signals) / sizeof(signals[0]); i++) {
+        /* What the caller ignores (e.g. nohup) stays ignored, also by the payload */
+        if (i < 2 || (sigaction(signals[i], NULL, &old) == 0 && old.sa_handler == SIG_DFL))
+            sigaction(signals[i], &sa, NULL);
+    }
+}
+
 void set_portable_home_and_config(char* basepath);
 
 /* We use this override to make the payload process a child of the fuse daemon */
@@ -991,13 +1030,15 @@ void fusefs_ll_op_init_override(void *userdata, struct fuse_conn_info *conn) {
     }
 
     if (pid != 0) {
-        sqfs_ll_op_init(userdata, conn);
         fusefs_init_ctx.childpid = pid;
+        raise(SIGCHLD); /* it may have ended already */
+        sqfs_ll_op_init(userdata, conn);
         return;
     }
 
-    /* in parent, child is $pid */
-    // int c;
+    /* in child. Without the fuse process there are no files, so end with it */
+    prctl(PR_SET_PDEATHSIG, SIGKILL);
+
     int i, dir_fd, res;
     char** real_argv;
 
@@ -1008,9 +1049,6 @@ void fusefs_ll_op_init_override(void *userdata, struct fuse_conn_info *conn) {
     char *fullpath = fusefs_init_ctx.fullpath;
     char *argv0_path = fusefs_init_ctx.argv0_path;
     char *mount_dir = fusefs_init_ctx.mountdir;
-
-    /* Fuse process has now daemonized, reap our child */
-    waitpid(pid, NULL, 0);
 
     dir_fd = open(mount_dir, O_RDONLY);
     if (dir_fd == -1) {
@@ -1092,7 +1130,6 @@ int fusefs_main(int argc, char* argv[]) {
     sqfs_ll* ll;
     struct fuse_opt fuse_opts[] = {
             {"offset=%zu", offsetof(sqfs_opts, offset), 0},
-            {"auto_unmount", 0},
             {"timeout=%u", offsetof(sqfs_opts, idle_timeout_secs), 0},
             {"fsname=squashfuse", 0},
             {"subtype=squashfuse", 0},
@@ -1126,7 +1163,7 @@ int fusefs_main(int argc, char* argv[]) {
     opts.image = NULL;
     opts.mountpoint = 0;
     opts.offset = 0;
-    opts.idle_timeout_secs = 1;
+    opts.idle_timeout_secs = 0;
     if (fuse_opt_parse(&args, &opts, fuse_opts, sqfs_opt_proc) == -1)
         sqfs_usage(argv[0], true, true);
 
@@ -1142,6 +1179,29 @@ int fusefs_main(int argc, char* argv[]) {
     if (fuse_cmdline_opts.mountpoint == NULL)
         sqfs_usage(argv[0], true, true);
 
+    /* fuse_daemonize() will unconditionally clobber fds 0-2.
+     *
+     * If we get one of these file descriptors in sqfs_ll_open,
+     * we're going to have a bad time. Just make sure that all
+     * these fds are open before opening the image file, that way
+     * we must get a different fd.
+     */
+    while (true) {
+        int fd = open("/dev/null", O_RDONLY);
+        if (fd == -1) {
+            /* Can't open /dev/null, how bizarre! However,
+             * fuse_deamonize won't clobber fds if it can't
+             * open /dev/null either, so we ought to be OK.
+             */
+            break;
+        }
+        if (fd > 2) {
+            /* fds 0-2 are now guaranteed to be open. */
+            close(fd);
+            break;
+        }
+    }
+
     /* OPEN FS */
     err = !(ll = sqfs_ll_open(opts.image, opts.offset));
 
@@ -1156,15 +1216,10 @@ int fusefs_main(int argc, char* argv[]) {
                 &sqfs_ll_ops,
                 sizeof(sqfs_ll_ops),
                 ll) == SQFS_OK) {
-            if (fuse_set_signal_handlers(ch.session) != -1) {
-                if (opts.idle_timeout_secs) {
-                    setup_idle_timeout(ch.session, opts.idle_timeout_secs);
-                }
-                /* FIXME: multithreading */
-                err = fuse_session_loop(ch.session);
-                teardown_idle_timeout();
-                fuse_remove_signal_handlers(ch.session);
-            }
+            fuse_session = ch.session;
+            set_signal_handlers();
+            /* FIXME: multithreading */
+            err = fuse_session_loop(ch.session);
             sqfs_ll_destroy(ll);
             sqfs_ll_unmount(&ch, fuse_cmdline_opts.mountpoint);
         }
@@ -1785,7 +1840,7 @@ int main(int argc, char* argv[]) {
     char* dir = realpath(appimage_path, NULL);
 
     char options[100];
-    sprintf(options, "ro,offset=%zu", fs_offset);
+    sprintf(options, "ro,auto_unmount,offset=%zu", fs_offset);
 
     child_argv[0] = dir;
     child_argv[1] = "-f";
@@ -1803,8 +1858,8 @@ int main(int argc, char* argv[]) {
     fusefs_init_ctx.argv0_path = argv0_path;
     fusefs_init_ctx.mountdir = mount_dir;
 
-    int rc = fusefs_main(6, child_argv);
-    if (0 != rc && -SIGINT != rc && -SIGTERM != rc) {
+    fusefs_main(6, child_argv);
+    if (fusefs_init_ctx.childpid == 0) {
         char* title;
         char* body;
         title = "Cannot mount AppImage, please check your FUSE setup.";
@@ -1816,10 +1871,13 @@ int main(int argc, char* argv[]) {
         printf("%s\n", body);
     };
 
-    // wait for childpid and return its error code
-    int status = 0;
-    int rv = waitpid(fusefs_init_ctx.childpid, &status, 0);
-    status = (rv > 0 && WIFEXITED (status)) ? WEXITSTATUS (status) :
-             (rv > 0 && WIFSIGNALED(status)) ? -WTERMSIG(status) : EXIT_EXECERROR;
-    return status;
+    // if somebody else has unmounted it, the payload may still run
+    while (fusefs_init_ctx.childpid != 0 && !payload_ended)
+        sleep(1);
+    rmdir(mount_dir);
+
+    // return the payload's error code
+    if (fusefs_init_ctx.childpid == 0)
+        return EXIT_EXECERROR;
+    return WIFEXITED(payload_status) ? WEXITSTATUS(payload_status) : 128 + WTERMSIG(payload_status);
 }

@@ -1,5 +1,5 @@
 diff --git a/lib/mount.c b/lib/mount.c
-index d71e6fc..ab3f54b 100644
+index d71e6fc..ec87c26 100644
 --- a/lib/mount.c
 +++ b/lib/mount.c
 @@ -41,7 +41,6 @@
@@ -67,6 +67,15 @@ index d71e6fc..ab3f54b 100644
  				       "--", mountpoint, NULL };
  
  		exec_fusermount(argv);
+@@ -319,7 +345,7 @@ static int setup_auto_unmount(const char *mountpoint, int quiet)
+ 		return -1;
+ 	}
+ 
+-	res = socketpair(PF_UNIX, SOCK_STREAM, 0, fds);
++	res = socketpair(PF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0, fds);
+ 	if(res == -1) {
+ 		perror("fuse: socketpair() failed");
+ 		return -1;
 @@ -346,7 +372,7 @@ static int setup_auto_unmount(const char *mountpoint, int quiet)
  			}
  		}
@@ -85,6 +94,15 @@ index d71e6fc..ab3f54b 100644
  		_exit(1);
  	}
  
+@@ -380,7 +406,7 @@ static int fuse_mount_fusermount(const char *mountpoint, struct mount_opts *mo,
+ 		return -1;
+ 	}
+ 
+-	res = socketpair(PF_UNIX, SOCK_STREAM, 0, fds);
++	res = socketpair(PF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0, fds);
+ 	if(res == -1) {
+ 		perror("fuse: socketpair() failed");
+ 		return -1;
 @@ -407,7 +433,7 @@ static int fuse_mount_fusermount(const char *mountpoint, struct mount_opts *mo,
  			}
  		}
