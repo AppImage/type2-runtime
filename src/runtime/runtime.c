@@ -64,6 +64,12 @@ extern int sqfs_opt_proc(void* data, const char* arg, int key, struct fuse_args*
 #include <libgen.h>
 #include <dirent.h>
 #include <ctype.h>
+#include <poll.h>
+#include <sys/syscall.h>
+
+#ifndef SYS_pidfd_open
+#define SYS_pidfd_open 434
+#endif
 
 const char* fusermountPath = NULL;
 
@@ -586,30 +592,116 @@ sqfs_err private_sqfs_stat(sqfs* fs, sqfs_inode* inode, struct stat* st) {
 extern int fusefs_main(int argc, char* argv[], void (* mounted)(void));
 // extern void ext2_quit(void);
 
-static pid_t fuse_pid;
 static int keepalive_pipe[2];
+
+/*
+ * How long the mount lives. The process that runs the AppImage execs AppRun once the mount is up:
+ * that is the app. It and everything it starts inherit the read end of keepalive_pipe, and the
+ * mount stays until all of them have closed it, so a normal quit or a crash still unmounts.
+ *
+ * A logout or shutdown sends SIGTERM (and SIGHUP) to every process of the session at once, this
+ * FUSE server included. Ending on it unmounted the AppImage while the app was still quitting, and
+ * the app then died of SIGBUS on the next page of its program it had not read yet. So SIGTERM,
+ * SIGHUP and SIGINT only mark the server as asked to end while the app runs; it ends once the app
+ * has exited (seen through a pidfd, Linux 5.3 and later) or once the keepalive pipe closes. The
+ * signal is not passed on to the app: it gets the session's own, and a repeated signal could cut
+ * its own quit short.
+ */
+static pid_t app_pid;
+static int app_pidfd = -1;
+static struct fuse_session* mounted_session;
+/* The app has exited, or the keepalive pipe closed: the mount may go. */
+static int app_ended;
+/* SIGTERM, SIGHUP or SIGINT came. */
+static int asked_to_end;
+
+static const int session_signals[] = {SIGTERM, SIGHUP, SIGINT};
+#define SESSION_SIGNALS (sizeof(session_signals) / sizeof(session_signals[0]))
+
+static void
+session_signal_handler(int sig) {
+    (void) sig;
+    __atomic_store_n(&asked_to_end, 1, __ATOMIC_SEQ_CST);
+    /* Runs on the loop's thread (the keepalive thread blocks these signals): the loop's read
+     * returns EINTR and the loop sees the session exited. */
+    if (__atomic_load_n(&app_ended, __ATOMIC_SEQ_CST) && mounted_session != NULL)
+        fuse_session_exit(mounted_session);
+}
 
 static void*
 write_pipe_thread(void* arg) {
     char c[32];
-    int res;
-    //  sprintf(stderr, "Called write_pipe_thread");
+    sigset_t signals;
+    struct pollfd fds[2];
+    size_t i;
+    (void) arg;
+
+    sigemptyset(&signals);
+    for (i = 0; i < SESSION_SIGNALS; i++)
+        sigaddset(&signals, session_signals[i]);
+    pthread_sigmask(SIG_BLOCK, &signals, NULL);
+
     memset(c, 'x', sizeof(c));
+    fcntl(keepalive_pipe[1], F_SETFL, fcntl(keepalive_pipe[1], F_GETFL) | O_NONBLOCK);
+    fds[0].fd = keepalive_pipe[1];
+    fds[0].events = POLLOUT;
+    fds[1].fd = app_pidfd; /* -1 without a pidfd: poll skips it */
+    fds[1].events = POLLIN;
     while (1) {
-        /* Write until we block, on broken pipe, exit */
-        res = write(keepalive_pipe[1], c, sizeof(c));
-        if (res == -1) {
-            kill(fuse_pid, SIGTERM);
+        /* Write until the pipe is full; any other error means every reader closed it. */
+        if (write(keepalive_pipe[1], c, sizeof(c)) != -1)
+            continue;
+        if (errno != EAGAIN && errno != EINTR)
+            break;
+        fds[0].revents = 0;
+        fds[1].revents = 0;
+        if (poll(fds, 2, -1) == -1) {
+            if (errno == EINTR)
+                continue;
             break;
         }
+        if (fds[1].revents & (POLLIN | POLLHUP)) {
+            /* The app exited; what it started may still hold the pipe, and the mount stays for
+             * it unless the server was asked to end. */
+            fds[1].fd = -1;
+            __atomic_store_n(&app_ended, 1, __ATOMIC_SEQ_CST);
+            if (__atomic_load_n(&asked_to_end, __ATOMIC_SEQ_CST))
+                break;
+        } else if (fds[1].revents) {
+            fds[1].fd = -1;
+        }
     }
+    __atomic_store_n(&app_ended, 1, __ATOMIC_SEQ_CST);
+    kill(getpid(), SIGTERM);
     return NULL;
+}
+
+/* The loop has ended and the server unmounts: the session's signals stay blocked from here on,
+ * also in the fusermount it starts (a blocked mask survives fork and exec), so a sweep of the
+ * session's processes can't stop the unmount halfway and leave a dead mount behind. */
+static void
+fuse_unmounting(void) {
+    sigset_t signals;
+    size_t i;
+
+    sigemptyset(&signals);
+    for (i = 0; i < SESSION_SIGNALS; i++)
+        sigaddset(&signals, session_signals[i]);
+    pthread_sigmask(SIG_BLOCK, &signals, NULL);
 }
 
 void
 fuse_mounted(void) {
     pthread_t thread;
-    fuse_pid = getpid();
+    struct sigaction action;
+    size_t i;
+
+    memset(&action, 0, sizeof(action));
+    action.sa_handler = session_signal_handler;
+    sigemptyset(&action.sa_mask);
+    /* No SA_RESTART: the signal has to interrupt the loop's read. */
+    for (i = 0; i < SESSION_SIGNALS; i++)
+        sigaction(session_signals[i], &action, NULL);
     pthread_create(&thread, NULL, write_pipe_thread, keepalive_pipe);
 }
 
@@ -1104,10 +1196,13 @@ int fusefs_main(int argc, char* argv[], void (* mounted)(void)) {
                     if (opts.idle_timeout_secs) {
                         setup_idle_timeout(ch.session, opts.idle_timeout_secs);
                     }
+                    mounted_session = ch.session;
                     if (mounted)
                         mounted();
                     /* FIXME: multithreading */
                     err = fuse_session_loop(ch.session);
+                    if (mounted)
+                        fuse_unmounting();
                     teardown_idle_timeout();
                     fuse_remove_signal_handlers(ch.session);
                 }
@@ -1728,6 +1823,7 @@ int main(int argc, char* argv[]) {
         exit(EXIT_EXECERROR);
     }
 
+    app_pid = getpid();
     pid = fork();
     if (pid == -1) {
         perror("fork error");
@@ -1736,6 +1832,13 @@ int main(int argc, char* argv[]) {
 
     if (pid == 0) {
         /* in child */
+
+        /* The parent becomes the app: the mount stays until it has exited (see app_pidfd). */
+        app_pidfd = (int) syscall(SYS_pidfd_open, app_pid, 0);
+        if (app_pidfd != -1 && getppid() != app_pid) {
+            close(app_pidfd);
+            app_pidfd = -1;
+        }
 
         fusermountPath = getenv("FUSERMOUNT_PROG");
         if (fusermountPath == NULL) {
