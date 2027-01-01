@@ -583,11 +583,17 @@ sqfs_err private_sqfs_stat(sqfs* fs, sqfs_inode* inode, struct stat* st) {
 
 /* ================= End ELF parsing */
 
-extern int fusefs_main(int argc, char* argv[], void (* mounted)(void));
+extern int fusefs_main(int argc, char* argv[], void (* mounted)(struct fuse_session*));
 // extern void ext2_quit(void);
 
-static pid_t fuse_pid;
+static struct fuse_session* served;
+static pthread_t serving_thread;
 static int keepalive_pipe[2];
+
+static void
+wake(int sig) {
+    (void)sig;
+}
 
 static void*
 write_pipe_thread(void* arg) {
@@ -598,18 +604,35 @@ write_pipe_thread(void* arg) {
     while (1) {
         /* Write until we block, on broken pipe, exit */
         res = write(keepalive_pipe[1], c, sizeof(c));
-        if (res == -1) {
-            kill(fuse_pid, SIGTERM);
+        if (res == -1)
             break;
-        }
+    }
+    /* The app is gone. The serving thread looks at the exit mark only between two requests, and a signal that
+     * comes after that look and before its next read of /dev/fuse wakes nothing: repeat it until it was seen. */
+    fuse_session_exit(served);
+    while (1) {
+        pthread_kill(serving_thread, SIGUSR1);
+        usleep(10000);
     }
     return NULL;
 }
 
 void
-fuse_mounted(void) {
+fuse_mounted(struct fuse_session* session) {
     pthread_t thread;
-    fuse_pid = getpid();
+    struct sigaction sa;
+    sigset_t set;
+
+    /* without SA_RESTART, so that it ends a blocked read */
+    memset(&sa, 0, sizeof(sa));
+    sa.sa_handler = wake;
+    sigaction(SIGUSR1, &sa, NULL);
+    sigemptyset(&set);
+    sigaddset(&set, SIGUSR1);
+    pthread_sigmask(SIG_UNBLOCK, &set, NULL);
+
+    served = session;
+    serving_thread = pthread_self();
     pthread_create(&thread, NULL, write_pipe_thread, keepalive_pipe);
 }
 
@@ -997,7 +1020,7 @@ void build_mount_point(char* mount_dir, const char* const argv0, const char* con
     snprintf(mount_dir, templen + prefix_len + namelen + suffix_len + 1, "%s/.mount_%.*sXXXXXX", temp_base, (int)namelen, path_basename);
 }
 
-int fusefs_main(int argc, char* argv[], void (* mounted)(void)) {
+int fusefs_main(int argc, char* argv[], void (* mounted)(struct fuse_session*)) {
     struct fuse_args args;
     sqfs_opts opts;
 
@@ -1105,9 +1128,14 @@ int fusefs_main(int argc, char* argv[], void (* mounted)(void)) {
                         setup_idle_timeout(ch.session, opts.idle_timeout_secs);
                     }
                     if (mounted)
-                        mounted();
+                        mounted(ch.session);
                     /* FIXME: multithreading */
                     err = fuse_session_loop(ch.session);
+                    /* no more wake-ups from here on: they would cut the wait for fusermount short */
+                    sigset_t wake_set;
+                    sigemptyset(&wake_set);
+                    sigaddset(&wake_set, SIGUSR1);
+                    pthread_sigmask(SIG_BLOCK, &wake_set, NULL);
                     teardown_idle_timeout();
                     fuse_remove_signal_handlers(ch.session);
                 }
